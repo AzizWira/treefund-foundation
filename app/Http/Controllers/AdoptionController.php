@@ -30,13 +30,13 @@ class AdoptionController extends Controller
     {
         abort_unless($offer->active && $offer->plot->status === 'approved', 404);
 
-        return view('checkout', compact('offer'));
+        return view('checkout', ['offer' => $offer, 'checkoutRequestId' => (string) \Illuminate\Support\Str::uuid()]);
     }
 
     public function store(Request $request, AdoptionService $service): mixed
     {
-        $data = $request->validate(['offer_id' => 'required|exists:offers,id', 'quantity' => 'required|integer|min:1|max:1000', 'certificate_name' => 'required|string|max:150', 'agree' => 'accepted']);
-        $order = $service->checkout($request->user(), Offer::findOrFail($data['offer_id']), (int) $data['quantity'], $data['certificate_name']);
+        $data = $request->validate(['offer_id' => 'required|exists:offers,id', 'quantity' => 'required|integer|min:1|max:1000', 'certificate_name' => 'required|string|max:150', 'agree' => 'accepted', 'checkout_request_id' => 'nullable|uuid']);
+        $order = $service->checkout($request->user(), Offer::findOrFail($data['offer_id']), (int) $data['quantity'], $data['certificate_name'], $data['checkout_request_id'] ?? null);
 
         return redirect()->route('orders.show', $order)->with('success', 'Kuota dicadangkan. Lanjutkan pembayaran Midtrans Sandbox.');
     }
@@ -71,7 +71,12 @@ class AdoptionController extends Controller
     public function pay(Request $request, Adoption $order, MidtransService $midtrans): mixed
     {
         $this->owner($request, $order);
+        abort_if($order->is_demo, 409, 'Pesanan demonstrasi tidak dapat dibayar.');
         try {
+            if ($request->input('method') === 'qris' && ($qrUrl = $midtrans->qris($order))) {
+                return response()->json(['qr_url' => $qrUrl]);
+            }
+
             return response()->json(['token' => $midtrans->token($order), 'client_key' => config('treefund.midtrans.client_key')]);
         } catch (ConnectionException|RequestException $e) {
             report($e);
@@ -84,17 +89,51 @@ class AdoptionController extends Controller
         }
     }
 
-    public function sync(Request $request, Adoption $order, MidtransService $midtrans, AdoptionService $service): mixed
+    public function cancelMandiri(Request $request, Adoption $order, MidtransService $midtrans): mixed
     {
         $this->owner($request, $order);
         try {
-            $service->applyProviderStatus($order, $midtrans->status($order));
+            $status = $midtrans->cancelMandiri($order);
+        } catch (ConnectionException|RequestException $e) {
+            report($e);
 
-            if ($request->expectsJson()) {
-                return response()->json(['status' => $order->fresh()->status]);
+            return back()->withErrors(['payment' => 'Pembatalan belum dapat dipastikan. Periksa status pesanan sebelum membuat adopsi baru.']);
+        } catch (\Illuminate\Contracts\Cache\LockTimeoutException) {
+            return back()->withErrors(['payment' => 'Pesanan sedang diproses. Tunggu sebentar lalu periksa status.']);
+        }
+
+        if ($status === 'pending') {
+            return back()->withErrors(['payment' => 'Midtrans belum mengonfirmasi pembatalan. Coba lagi atau periksa status pesanan.']);
+        }
+
+        $message = match ($status) {
+            'paid' => 'Midtrans sudah mengonfirmasi pembayaran ini.',
+            'review' => 'Pembayaran sedang ditinjau. Tunggu hasil peninjauan sebelum membuat adopsi baru.',
+            default => 'Tagihan lama sudah ditutup. Jika masih ingin beradopsi, gunakan tombol Buat Adopsi Baru.',
+        };
+
+        return redirect()->route('orders.show', $order)->with('success', $message);
+    }
+
+    public function sync(Request $request, Adoption $order, MidtransService $midtrans): mixed
+    {
+        $this->owner($request, $order);
+        try {
+            $payment = null;
+            if (! $order->is_demo && in_array($order->status, ['pending', 'review'], true)) {
+                $payment = $midtrans->reconcile($order);
             }
 
-            return back()->with('success', 'Status pembayaran diperiksa dari server Midtrans.');
+            if ($request->expectsJson()) {
+                $status = $order->fresh()->status;
+                $details = $status === 'pending'
+                    ? array_intersect_key($payment ?? [], array_flip(['payment_type', 'va_numbers', 'permata_va_number', 'biller_code', 'bill_key']))
+                    : [];
+
+                return response()->json(['status' => $status, 'payment_details' => $details]);
+            }
+
+            return back()->with('success', 'Status pembayaran telah diperiksa.');
         } catch (ConnectionException|RequestException $e) {
             report($e);
 
@@ -102,7 +141,7 @@ class AdoptionController extends Controller
                 return response()->json(['message' => 'Status pembayaran belum dapat dikonfirmasi. Pemeriksaan akan dicoba kembali.'], 503);
             }
 
-            return back()->withErrors(['payment' => 'Status belum dapat diperiksa. Pastikan kunci Sandbox benar dan transaksi sudah dibuka melalui Snap.']);
+            return back()->withErrors(['payment' => 'Status belum dapat diperiksa. Pastikan konfigurasi Sandbox benar dan transaksi sudah dibuat di Midtrans.']);
         }
     }
 
@@ -128,8 +167,28 @@ class AdoptionController extends Controller
 
     public function mapData(Request $request): mixed
     {
-        $trees = Tree::with('item.offer.plot', 'planting', 'monitorings')->whereHas('item.adoption', fn ($q) => $q->where('user_id', $request->user()->id)->where('status', 'paid'))->whereHas('planting', fn ($q) => $q->where('status', 'approved'))->get();
+        $trees = Tree::with('item.offer.plot', 'planting', 'monitorings')
+            ->whereHas('item.adoption', fn ($query) => $query->where('user_id', $request->user()->id)->where('status', 'paid'))
+            ->get();
 
-        return response()->json($trees->map(fn ($t) => ['id' => $t->id, 'code' => $t->code, 'species' => $t->item->offer->species, 'plot' => $t->item->offer->plot->name, 'latitude' => (float) $t->planting->latitude, 'longitude' => (float) $t->planting->longitude, 'updated_at' => $t->monitorings->where('status', 'approved')->first()?->observed_at?->format('d M Y') ?? $t->planting->planted_at->format('d M Y')]));
+        return response()->json($trees->map(function (Tree $tree): array {
+            $plot = $tree->item->offer->plot;
+            $planting = $tree->planting;
+            $verified = $planting?->status === 'approved';
+
+            return [
+                'id' => $tree->id,
+                'code' => $tree->code,
+                'species' => $tree->item->offer->species,
+                'plot' => $plot->name,
+                'plot_id' => $plot->id,
+                'planted' => $verified,
+                'latitude' => (float) ($verified ? $planting->latitude : $plot->latitude),
+                'longitude' => (float) ($verified ? $planting->longitude : $plot->longitude),
+                'updated_at' => $verified
+                    ? ($tree->monitorings->firstWhere('status', 'approved')?->observed_at ?? $planting->planted_at)->translatedFormat('d M Y')
+                    : null,
+            ];
+        }));
     }
 }

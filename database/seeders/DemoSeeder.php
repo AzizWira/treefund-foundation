@@ -22,6 +22,9 @@ class DemoSeeder extends Seeder
         if (! app()->environment(['local', 'testing'])) {
             throw new \RuntimeException('DemoSeeder hanya untuk local/testing.');
         }
+        foreach (['demo-menanam.jpg', 'demo-kakao-pohon.jpg'] as $photo) {
+            Storage::disk('local')->put('demo/'.$photo, file_get_contents(public_path('assets/photos/'.$photo)));
+        }
         $this->call(TerminRuleSeeder::class);
         $admin = User::firstOrCreate(['email' => 'admin@treefund.test'], ['name' => 'Rian Pratama', 'password' => Hash::make('TreeFund!2026')]);
         $admin->forceFill(['role' => 'admin', 'can_manage_finance' => true, 'email_verified_at' => now()])->save();
@@ -45,12 +48,11 @@ class DemoSeeder extends Seeder
             app(AdoptionService::class)->applyProviderStatus($order, ['transaction_status' => 'settlement', 'transaction_id' => 'DEMO-NOT-MIDTRANS']);
             $trees = $order->items()->first()->trees;
             foreach ($trees as $i => $tree) {
-                $planting = Planting::create(['tree_id' => $tree->id, 'planted_at' => today()->subMonths(4), 'latitude' => -8.128492 + $i * 0.0001, 'longitude' => 114.28391 + $i * 0.0001, 'photo' => 'demo/tree.svg', 'status' => $i === 2 ? 'pending' : 'approved', 'reviewed_by' => $i === 2 ? null : $admin->id]);
+                $planting = Planting::create(['tree_id' => $tree->id, 'planted_at' => today()->subMonths(4), 'latitude' => -8.128492 + $i * 0.0001, 'longitude' => 114.28391 + $i * 0.0001, 'photo' => 'demo/demo-menanam.jpg', 'status' => $i === 2 ? 'pending' : 'approved', 'reviewed_by' => $i === 2 ? null : $admin->id]);
                 if ($i < 2) {
-                    Monitoring::create(['tree_id' => $tree->id, 'observed_at' => today()->subDays(7), 'height' => 40 + $i * 5, 'health' => 'healthy', 'care_note' => 'Daun sehat, pemupukan organik dan penyiraman berkala. Data demonstrasi.', 'photo' => 'demo/tree.svg', 'status' => $i === 0 ? 'approved' : 'pending', 'reviewed_by' => $i === 0 ? $admin->id : null]);
+                    Monitoring::create(['tree_id' => $tree->id, 'observed_at' => today()->subDays(7), 'height' => 40 + $i * 5, 'health' => 'healthy', 'care_note' => 'Daun sehat, pemupukan organik dan penyiraman berkala. Data demonstrasi.', 'photo' => 'demo/demo-kakao-pohon.jpg', 'status' => $i === 0 ? 'approved' : 'pending', 'reviewed_by' => $i === 0 ? $admin->id : null]);
                 }
             }
-            Storage::disk('local')->put('demo/tree.svg', '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="#e4ede2"/><path d="M320 320V170m0 50q-150-100-70-140 90 0 70 140m0-20q150-100 70-140-90 0-70 140" fill="#2d6a4f" stroke="#163e2b" stroke-width="14"/><text x="320" y="375" text-anchor="middle" fill="#163e2b" font-family="sans-serif" font-size="20">Dokumentasi demonstrasi TreeFund</text></svg>');
         }
         if (! Plot::where('status', 'pending')->exists()) {
             Plot::create(['partner_id' => $partner->id, 'name' => 'Pengajuan Lahan Wonosari', 'location' => 'Malang, Jawa Timur', 'latitude' => -8.02, 'longitude' => 112.49, 'capacity' => 80, 'proposed_species' => 'Alpukat', 'status' => 'pending']);

@@ -15,9 +15,22 @@ use Illuminate\Validation\ValidationException;
 
 class AdoptionService
 {
-    public function checkout(User $user, Offer $offer, int $quantity, string $name): Adoption
+    public function checkout(User $user, Offer $offer, int $quantity, string $name, ?string $checkoutRequestId = null): Adoption
     {
-        return DB::transaction(function () use ($user, $offer, $quantity, $name) {
+        return DB::transaction(function () use ($user, $offer, $quantity, $name, $checkoutRequestId) {
+            if ($checkoutRequestId !== null) {
+                User::lockForUpdate()->findOrFail($user->id);
+                $existing = Adoption::where('user_id', $user->id)->where('checkout_request_id', $checkoutRequestId)->first();
+                if ($existing) {
+                    $item = $existing->items()->first();
+                    if ($item?->offer_id !== $offer->id || $item?->quantity !== $quantity || $existing->certificate_name !== $name) {
+                        throw ValidationException::withMessages(['quantity' => 'Formulir ini sudah digunakan. Buka kembali halaman checkout untuk pesanan baru.']);
+                    }
+
+                    return $existing;
+                }
+            }
+
             $plot = Plot::lockForUpdate()->findOrFail($offer->plot_id);
             $offer = Offer::findOrFail($offer->id);
             if (! $offer->active || $plot->status !== 'approved' || $plot->partner->status !== 'approved') {
@@ -27,7 +40,7 @@ class AdoptionService
                 throw ValidationException::withMessages(['quantity' => 'Kuota lahan tidak mencukupi. Pilih jumlah atau lahan lainnya.']);
             }
             $plot->increment('reserved', $quantity);
-            $order = Adoption::create(['user_id' => $user->id, 'reference' => 'TF-'.now()->format('ymd').'-'.Str::upper(Str::random(10)), 'certificate_name' => $name, 'total' => $offer->price * $quantity, 'status' => 'pending', 'expires_at' => now()->addMinutes(config('treefund.reservation_minutes'))]);
+            $order = Adoption::create(['user_id' => $user->id, 'checkout_request_id' => $checkoutRequestId, 'reference' => 'TF-'.now()->format('ymd').'-'.Str::upper(Str::random(10)), 'certificate_name' => $name, 'total' => $offer->price * $quantity, 'status' => 'pending', 'expires_at' => now()->addMinutes(config('treefund.reservation_minutes'))]);
             $order->items()->create(['offer_id' => $offer->id, 'quantity' => $quantity, 'unit_price' => $offer->price]);
             app(ActivityService::class)->audit('adoption.checkout', $order);
             app(ActivityService::class)->notify($user->id, 'Pesanan adopsi Anda siap dibayar', 'Kuota pohon pilihan Anda telah dicadangkan. Selesaikan pembayaran sebelum batas waktu.', '/orders/'.$order->id, 'payment_pending', ['reference' => $order->reference, 'amount' => $order->total, 'deadline' => $order->expires_at->format('d M Y, H:i')]);
@@ -91,7 +104,7 @@ class AdoptionService
     {
         DB::transaction(function () use ($order) {
             $order = Adoption::lockForUpdate()->findOrFail($order->id);
-            if ($order->status !== 'pending' || $order->snap_token || $order->expires_at->isFuture()) {
+            if ($order->status !== 'pending' || $order->hasProviderPayment() || $order->expires_at->isFuture()) {
                 return;
             }
             foreach ($order->items()->with('offer')->get() as $item) {

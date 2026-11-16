@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\Adoption;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Validation\ValidationException;
@@ -32,6 +33,7 @@ class MidtransService
         return Cache::lock('snap-order-'.$order->id, 35)->block(5, function () use ($order) {
             $order->refresh();
             abort_unless($order->status === 'pending' && $order->expires_at->isFuture(), 409, 'Pesanan tidak dapat dibayar.');
+            abort_if($order->usesCoreQris(), 409, 'QRIS sudah dipilih untuk pesanan ini. Lanjutkan dengan QRIS.');
             if ($order->snap_token) {
                 return $order->snap_token;
             }
@@ -53,9 +55,128 @@ class MidtransService
         });
     }
 
-    public function status(Adoption $order): array
+    public function qris(Adoption $order): ?string
     {
-        $data = Http::withBasicAuth($this->key(), '')->acceptJson()->timeout(15)->get(config('treefund.midtrans.api_url').'/'.rawurlencode($order->reference).'/status')->throw()->json();
+        $key = $this->key();
+
+        return Cache::lock('snap-order-'.$order->id, 35)->block(5, function () use ($order, $key): ?string {
+            $order = DB::transaction(function () use ($order): Adoption {
+                $order = Adoption::lockForUpdate()->findOrFail($order->id);
+                abort_unless($order->status === 'pending' && $order->expires_at->isFuture(), 409, 'Pesanan tidak dapat dibayar.');
+                if (! $order->hasProviderPayment()) {
+                    $order->update(['payment_url' => Adoption::QRIS_REQUESTED]);
+                }
+
+                return $order;
+            });
+            if ($order->snap_token || $order->qrisUrl()) {
+                return $order->qrisUrl();
+            }
+
+            $result = Http::withBasicAuth($key, '')->acceptJson()->timeout(20)->post(config('treefund.midtrans.api_url').'/charge', [
+                'payment_type' => 'qris',
+                'qris' => ['acquirer' => 'gopay'],
+                'transaction_details' => ['order_id' => $order->reference, 'gross_amount' => $order->total],
+                'custom_expiry' => [
+                    'order_time' => $order->created_at->copy()->setTimezone('Asia/Jakarta')->format('Y-m-d H:i:s O'),
+                    'expiry_duration' => max(1, (int) round($order->created_at->diffInMinutes($order->expires_at))),
+                    'unit' => 'minute',
+                ],
+            ]);
+            $code = (string) $result->json('status_code', $result->status());
+            if (in_array($code, ['400', '401', '402', '403', '408', '413'], true)) {
+                Adoption::whereKey($order->id)->where('payment_url', Adoption::QRIS_REQUESTED)->update(['payment_url' => null]);
+            }
+            if ($code === '402') {
+                throw ValidationException::withMessages(['payment' => 'QRIS Core API belum aktif untuk merchant Sandbox ini.']);
+            }
+
+            $data = $code === '406' ? $this->status($order) : $result->throw()->json();
+            if (! in_array($code, ['201', '406'], true) || ! is_array($data) || ($data['payment_type'] ?? null) !== 'qris' || ($data['transaction_status'] ?? null) !== 'pending') {
+                throw ValidationException::withMessages(['payment' => 'Kode QR belum tersedia dari Midtrans. Periksa status atau coba kembali.']);
+            }
+            $this->validateIdentity($order, $data);
+            $url = collect($data['actions'] ?? [])->firstWhere('name', 'generate-qr-code')['url'] ?? null;
+            $apiUrl = rtrim(config('treefund.midtrans.api_url'), '/');
+            $qrPattern = '~^'.preg_quote($apiUrl, '~').'/qris/[a-zA-Z0-9-]+/qr-code$~D';
+            if ($code === '406' && is_string($data['transaction_id'] ?? null)) {
+                $url = $apiUrl.'/qris/'.rawurlencode($data['transaction_id']).'/qr-code';
+            }
+            if (! is_string($url) || ! preg_match($qrPattern, $url)) {
+                throw ValidationException::withMessages(['payment' => 'Midtrans belum memberikan URL QR yang valid.']);
+            }
+            $order->update(['payment_url' => $url]);
+
+            return $url;
+        });
+    }
+
+    public function cancelMandiri(Adoption $order): string
+    {
+        return Cache::lock('snap-order-'.$order->id, 60)->block(5, function () use ($order): string {
+            $order->refresh();
+            if ($order->status !== 'pending') {
+                return $order->status;
+            }
+            if ($order->is_demo || ! $order->snap_token) {
+                throw ValidationException::withMessages(['payment' => 'Pesanan ini belum mempunyai tagihan Mandiri.']);
+            }
+
+            $payment = $this->status($order);
+            if (($payment['payment_type'] ?? null) !== 'echannel') {
+                throw ValidationException::withMessages(['payment' => 'Pembatalan ini hanya tersedia untuk tagihan Mandiri.']);
+            }
+
+            if ($payment['transaction_status'] === 'pending') {
+                $response = Http::withBasicAuth($this->key(), '')->acceptJson()->withBody('')->timeout(15)
+                    ->send('POST', config('treefund.midtrans.api_url').'/'.rawurlencode($order->reference).'/cancel');
+                $payment = $this->status($order);
+                if ($payment['transaction_status'] === 'pending') {
+                    logger()->warning('Midtrans has not confirmed the Mandiri cancellation.', [
+                        'adoption_id' => $order->id,
+                        'http_status' => $response->status(),
+                        'midtrans_code' => $response->json('status_code'),
+                    ]);
+                }
+            }
+
+            app(AdoptionService::class)->applyProviderStatus($order, $payment);
+
+            return $order->fresh()->status;
+        });
+    }
+
+    public function reconcile(Adoption $order): ?array
+    {
+        $service = app(AdoptionService::class);
+        if (! $order->hasProviderPayment()) {
+            $service->expireUnissued($order);
+
+            return null;
+        }
+
+        $allowNotFound = $order->payment_url === Adoption::QRIS_REQUESTED
+            && $order->expires_at->copy()->addMinute()->isPast();
+        $payment = $this->status($order, $allowNotFound);
+        if ($payment === []) {
+            Adoption::whereKey($order->id)->where('payment_url', Adoption::QRIS_REQUESTED)->update(['payment_url' => null]);
+            $service->expireUnissued($order);
+
+            return null;
+        }
+
+        $service->applyProviderStatus($order, $payment);
+
+        return $payment;
+    }
+
+    public function status(Adoption $order, bool $allowNotFound = false): array
+    {
+        $response = Http::withBasicAuth($this->key(), '')->acceptJson()->timeout(15)->get(config('treefund.midtrans.api_url').'/'.rawurlencode($order->reference).'/status');
+        if ($allowNotFound && (string) $response->json('status_code') === '404') {
+            return [];
+        }
+        $data = $response->throw()->json();
         $this->validateIdentity($order, $data);
 
         return $data;

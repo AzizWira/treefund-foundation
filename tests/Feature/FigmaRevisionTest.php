@@ -33,7 +33,7 @@ class FigmaRevisionTest extends TestCase
         $owner = $record->tree->item->adoption->user;
         $path = '/files/planting/'.$record->id;
         $this->actingAs($owner)->get($path.'?preview=1')->assertOk()->assertSee('Dokumentasi Bukti Tanam')->assertSee('Unduh Berkas');
-        $this->get($path.'?download=1')->assertOk()->assertDownload('tree.svg');
+        $this->get($path.'?download=1')->assertOk()->assertDownload(basename($record->photo));
         $this->get($path)->assertOk()->assertHeader('X-Content-Type-Options', 'nosniff');
         $other = User::where('role', 'donor')->where('id', '!=', $owner->id)->firstOrFail();
         $this->actingAs($other);

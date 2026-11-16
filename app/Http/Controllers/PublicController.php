@@ -49,6 +49,7 @@ class PublicController extends Controller
             'latitude' => (float) $plot->latitude, 'longitude' => (float) $plot->longitude,
             'species' => $plot->offers->where('active', true)->pluck('species')->values(),
             'available' => $plot->available,
+            'photo' => $plot->offers->where('active', true)->first()?->photo,
         ]));
     }
 }

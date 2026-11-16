@@ -7,24 +7,37 @@ export function initPaymentWatch({
     clearTimeout = globalThis.clearTimeout,
     AbortController = globalThis.AbortController,
     csrf = () => document.querySelector('meta[name=csrf-token]')?.content,
+    onPaymentDetails = () => {},
 } = {}) {
     const element = document.querySelector('[data-payment-watch]');
     if (!element) return;
     const notice = document.querySelector('[data-payment-watch-status]');
     let enabled = element.dataset.paymentIssued === 'true';
+    const deadline = Date.parse(element.dataset.paymentDeadline || '');
+    const canCheck = () => enabled || Date.now() >= deadline;
     let stopped = false;
-    let busy = false;
+    let inFlight;
     let timer;
     let failures = 0;
     let controller = new AbortController();
     const schedule = (delay = 10000) => {
         clearTimeout(timer);
-        if (enabled && !stopped) timer = setTimeout(check, delay);
+        if (stopped) return;
+        if (canCheck()) {
+            timer = setTimeout(check, delay);
+        } else if (Number.isFinite(deadline)) {
+            timer = setTimeout(check, Math.min(2 ** 31 - 1, Math.max(0, deadline - Date.now()) + 250));
+        }
     };
-    async function check() {
-        if (!enabled || stopped || busy) return;
+    function check() {
+        if (inFlight) return inFlight;
+        inFlight = requestStatus().finally(() => { inFlight = undefined; });
+        return inFlight;
+    }
+    async function requestStatus() {
+        if (stopped) return;
+        if (!canCheck()) { schedule(); return; }
         if (document.hidden || !navigator.onLine) { schedule(); return; }
-        busy = true;
         let delay = 10000;
         try {
             const response = await fetch(element.dataset.syncUrl, {
@@ -43,20 +56,21 @@ export function initPaymentWatch({
             if (!response.ok) throw new Error();
             const data = await response.json();
             failures = 0;
+            onPaymentDetails(data.payment_details);
             if (data.status && data.status !== 'pending') {
                 stopped = true;
                 notice.textContent = data.status === 'paid' ? 'Pembayaran berhasil. Memperbarui sertifikat dan pohon Anda…' : 'Status pembayaran berubah. Memperbarui halaman…';
                 window.location.reload();
-                return;
+                return data.status;
             }
             notice.textContent = 'Menunggu pembayaran. Status diperiksa otomatis setiap 10 detik.';
+            return data.status;
         } catch (error) {
             if (error.name === 'AbortError') return;
             failures++;
             delay = Math.min(30000, 10000 + failures * 5000);
             notice.textContent = 'Pemeriksaan otomatis akan dicoba kembali. Tombol Periksa Status Pembayaran tetap dapat digunakan.';
         } finally {
-            busy = false;
             schedule(delay);
         }
     }
@@ -66,7 +80,6 @@ export function initPaymentWatch({
     window.addEventListener('pageshow', event => {
         if (event.persisted) {
             stopped = false;
-            busy = false;
             controller = new AbortController();
             schedule(1200);
         }
@@ -75,6 +88,6 @@ export function initPaymentWatch({
         start() { enabled = true; schedule(1200); },
         check() { enabled = true; clearTimeout(timer); return check(); }
     };
-    if (enabled) schedule(1200);
+    schedule(1200);
     return watcher;
 }

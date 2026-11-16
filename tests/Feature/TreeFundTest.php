@@ -10,6 +10,7 @@ use App\Models\Monitoring;
 use App\Models\Offer;
 use App\Models\Partner;
 use App\Models\Planting;
+use App\Models\Plot;
 use App\Models\TerminRule;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -139,9 +140,21 @@ class TreeFundTest extends TestCase
         $this->get('/orders/'.$order->id)->assertOk()->assertDontSee('data-payment-watch', false)->assertSee('Unduh E-Sertifikat');
     }
 
+    public function test_unissued_order_sync_expires_only_after_deadline_without_contacting_midtrans(): void
+    {
+        Http::fake();
+        $order = $this->order(1);
+        $this->actingAs($this->donor)->postJson('/orders/'.$order->id.'/sync')->assertOk()->assertJsonPath('status', 'pending');
+        $order->update(['expires_at' => now()->subMinute()]);
+        $this->postJson('/orders/'.$order->id.'/sync')->assertOk()->assertJsonPath('status', 'expired');
+        $this->postJson('/orders/'.$order->id.'/sync')->assertOk()->assertJsonPath('status', 'expired');
+        Http::assertNothingSent();
+    }
+
     public function test_unavailable_payment_api_returns_json_for_automatic_retry(): void
     {
         $order = $this->order();
+        $order->update(['snap_token' => 'issued-sandbox-token']);
         Http::fake([config('treefund.midtrans.api_url').'/*' => Http::response([], 503)]);
         $this->actingAs($this->donor)->postJson('/orders/'.$order->id.'/sync')->assertStatus(503)->assertJsonStructure(['message']);
         $this->assertSame('pending', $order->fresh()->status);
@@ -192,8 +205,12 @@ class TreeFundTest extends TestCase
     {
         Storage::fake('local');
         $order = $this->order(1);
-        Http::fake([config('treefund.midtrans.api_url').'/*' => Http::response($this->payment($order))]);
-        $this->actingAs($this->donor)->postJson('/orders/'.$order->id.'/sync')->assertOk()->assertJsonPath('status', 'paid');
+        Http::fake([
+            config('treefund.midtrans.snap_url') => Http::response(['token' => 'issued-sandbox-token']),
+            config('treefund.midtrans.api_url').'/*' => Http::response($this->payment($order)),
+        ]);
+        $this->actingAs($this->donor)->postJson('/orders/'.$order->id.'/pay')->assertOk()->assertJsonPath('token', 'issued-sandbox-token');
+        $this->postJson('/orders/'.$order->id.'/sync')->assertOk()->assertJsonPath('status', 'paid');
         $work = WorkOrder::whereHas('item', fn ($query) => $query->where('adoption_id', $order->id))->firstOrFail();
         $tree = $work->item->trees->firstOrFail();
         $this->actingAs($this->farmer)->get('/partner/work-orders/'.$work->id)->assertOk();
@@ -320,6 +337,18 @@ class TreeFundTest extends TestCase
         $this->assertSame('pending', $order->status);
     }
 
+    public function test_checkout_retry_reuses_the_same_order_and_reserves_only_once(): void
+    {
+        $offer = Offer::firstOrFail();
+        $reserved = $offer->plot->reserved;
+        $payload = ['offer_id' => $offer->id, 'quantity' => 1, 'certificate_name' => 'Nama uji', 'agree' => '1', 'checkout_request_id' => (string) \Illuminate\Support\Str::uuid()];
+        $this->actingAs($this->donor);
+        $first = $this->post('/orders', $payload)->assertRedirect()->headers->get('Location');
+        $this->post('/orders', $payload)->assertRedirect($first);
+        $this->assertSame($reserved + 1, $offer->plot->fresh()->reserved);
+        $this->assertSame(1, Adoption::where('checkout_request_id', $payload['checkout_request_id'])->count());
+    }
+
     public function test_checkout_cannot_exceed_shared_plot_quota(): void
     {
         $offer = Offer::first();
@@ -351,6 +380,63 @@ class TreeFundTest extends TestCase
         $this->postJson('/orders/'.$order->id.'/pay')->assertOk();
         Http::assertSentCount(1);
         Http::assertSent(fn ($request) => $request->url() === config('treefund.midtrans.snap_url') && $request['transaction_details']['gross_amount'] === $order->total && ! str_contains($request->url(), 'app.midtrans.com'));
+    }
+
+    public function test_core_qris_reuses_the_same_charge_and_confirms_payment_through_midtrans(): void
+    {
+        $order = $this->order();
+        $api = config('treefund.midtrans.api_url');
+        $qrUrl = $api.'/qris/sandbox-qr-id/qr-code';
+        $status = $this->payment($order);
+        Http::fake([
+            $api.'/charge' => Http::response([
+                ...$status,
+                'status_code' => '201',
+                'payment_type' => 'qris',
+                'transaction_status' => 'pending',
+                'actions' => [['name' => 'generate-qr-code', 'url' => $qrUrl]],
+            ], 201),
+            $api.'/'.$order->reference.'/status' => Http::response($status),
+        ]);
+        $path = '/orders/'.$order->id;
+        $this->actingAs($this->donor)->postJson($path.'/pay', ['method' => 'qris'])->assertOk()->assertJsonPath('qr_url', $qrUrl);
+        $this->postJson($path.'/pay', ['method' => 'qris'])->assertOk()->assertJsonPath('qr_url', $qrUrl);
+        $this->postJson($path.'/pay', ['method' => 'gopay'])->assertConflict();
+        $this->get($path)->assertOk()->assertSee('Salin QR &amp; Buka Simulator', false)->assertSee($qrUrl);
+        Http::assertSentCount(1);
+        Http::assertSent(fn ($request) => $request->url() === $api.'/charge'
+            && $request['payment_type'] === 'qris'
+            && $request['transaction_details']['order_id'] === $order->reference
+            && $request['transaction_details']['gross_amount'] === $order->total);
+        $this->postJson($path.'/sync')->assertOk()->assertJsonPath('status', 'paid');
+        $this->assertSame('paid', $order->fresh()->status);
+    }
+
+    public function test_qris_uses_existing_snap_payment_for_orders_that_already_have_a_token(): void
+    {
+        $order = $this->order();
+        $order->update(['snap_token' => 'existing-token']);
+        $this->actingAs($this->donor)->postJson('/orders/'.$order->id.'/pay', ['method' => 'qris'])
+            ->assertOk()->assertJsonPath('token', 'existing-token');
+        Http::assertNothingSent();
+    }
+
+    public function test_pending_bank_payment_returns_provider_codes_without_updating_to_paid(): void
+    {
+        $order = $this->order();
+        $order->update(['snap_token' => 'existing-token']);
+        $status = [
+            ...$this->payment($order, 'pending'),
+            'payment_type' => 'echannel',
+            'biller_code' => '70012',
+            'bill_key' => '001234',
+        ];
+        Http::fake([config('treefund.midtrans.api_url').'/*' => Http::response($status)]);
+        $this->actingAs($this->donor)->postJson('/orders/'.$order->id.'/sync')
+            ->assertOk()->assertJsonPath('status', 'pending')
+            ->assertJsonPath('payment_details.biller_code', '70012')
+            ->assertJsonPath('payment_details.bill_key', '001234')
+            ->assertJsonMissingPath('payment_details.signature_key');
     }
 
     public function test_no_keys_produces_actionable_validation_error(): void
@@ -440,10 +526,16 @@ class TreeFundTest extends TestCase
         $this->get('/files/legal/'.Partner::first()->id)->assertForbidden();
     }
 
-    public function test_map_exposes_only_approved_coordinates_of_owned_trees(): void
+    public function test_map_returns_owned_tree_coordinates_and_uses_plot_for_unverified_trees(): void
     {
         $rows = $this->actingAs($this->donor)->getJson('/map/data')->assertOk()->json();
-        $this->assertCount(2, $rows);
+        $this->assertCount(3, $rows);
+        $this->assertCount(2, array_filter($rows, fn ($row) => $row['planted']));
+        $waiting = collect($rows)->firstWhere('planted', false);
+        $plot = Plot::findOrFail($waiting['plot_id']);
+        $this->assertEquals((float) $plot->latitude, $waiting['latitude']);
+        $this->assertEquals((float) $plot->longitude, $waiting['longitude']);
+        $this->assertNull($waiting['updated_at']);
         $this->assertArrayNotHasKey('bank_account', $rows[0]);
         $this->assertArrayNotHasKey('document', $rows[0]);
         $this->actingAs(User::factory()->create())->getJson('/map/data')->assertOk()->assertExactJson([]);

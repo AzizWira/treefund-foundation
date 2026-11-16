@@ -4,6 +4,8 @@ namespace Tests\Feature;
 
 use App\Models\Adoption;
 use App\Models\Monitoring;
+use App\Models\Offer;
+use App\Models\Planting;
 use App\Models\Plot;
 use App\Models\User;
 use App\Models\WorkOrder;
@@ -25,10 +27,24 @@ class CompleteDemoSeederTest extends TestCase
         Mail::fake();
         Http::preventStrayRequests();
         $this->seed(CompleteDemoSeeder::class);
-        $this->assertSame(14, User::count());
+        $this->assertSame(20, User::count());
+        $this->getJson('/peta/data')->assertOk()->assertJsonCount(35);
         $this->assertSame(36, Adoption::count());
         $this->assertSame(20, Adoption::where('status', 'paid')->count());
         $this->assertGreaterThan(0, Monitoring::count());
+        $photoHashes = [];
+        foreach (Offer::pluck('photo') as $photo) {
+            $photoHashes[] = hash_file('sha256', public_path($photo));
+        }
+        foreach ([...Planting::pluck('photo'), ...Monitoring::pluck('photo')] as $photo) {
+            $photoHashes[] = hash('sha256', Storage::disk('local')->get($photo));
+        }
+        $this->assertCount(count($photoHashes), array_unique($photoHashes), 'Each demo record must use a different photograph.');
+
+        $donor = User::where('email', 'donatur@treefund.test')->firstOrFail();
+        $rows = $this->actingAs($donor)->getJson('/map/data')->assertOk()->json();
+        $this->assertTrue(collect($rows)->contains(fn ($row) => $row['planted'] && str_contains($row['plot'], 'Dataran Gayo')));
+        $this->assertTrue(collect($rows)->contains('planted', false));
         foreach (Plot::all() as $plot) {
             $items = DB::table('adoption_items')->join('adoptions', 'adoptions.id', '=', 'adoption_items.adoption_id')->join('offers', 'offers.id', '=', 'adoption_items.offer_id')->where('offers.plot_id', $plot->id);
             $this->assertSame((int) (clone $items)->where('adoptions.status', 'paid')->sum('quantity'), $plot->confirmed);

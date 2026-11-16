@@ -43,6 +43,7 @@ export function initRevisionUI(scope = document) {
     deleteDialog?.querySelector('[data-confirm-delete]')?.addEventListener('click', event => {
         if (!deleteForm) return;
         event.currentTarget.disabled = true;
+        document.dispatchEvent(new Event('treefund:form-processing'));
         deleteForm.submit();
     });
     scope.querySelectorAll('[data-print]').forEach(button => button.addEventListener('click', () => window.print()));

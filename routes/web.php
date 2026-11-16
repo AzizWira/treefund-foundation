@@ -52,8 +52,9 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Route::post('/orders', [AdoptionController::class, 'store'])->name('orders.store')->middleware('throttle:10,1');
         Route::get('/orders', [AdoptionController::class, 'orders'])->name('orders');
         Route::get('/orders/{order}', [AdoptionController::class, 'show'])->name('orders.show');
-        Route::post('/orders/{order}/pay', [AdoptionController::class, 'pay'])->name('orders.pay')->middleware('throttle:10,1');
-        Route::post('/orders/{order}/sync', [AdoptionController::class, 'sync'])->name('orders.sync')->middleware('throttle:10,1');
+        Route::post('/orders/{order}/pay', [AdoptionController::class, 'pay'])->name('orders.pay')->middleware('throttle:10,1,treefund-pay:');
+        Route::post('/orders/{order}/cancel-mandiri', [AdoptionController::class, 'cancelMandiri'])->name('orders.cancel-mandiri')->middleware('throttle:5,1,treefund-cancel-mandiri:');
+        Route::post('/orders/{order}/sync', [AdoptionController::class, 'sync'])->name('orders.sync')->middleware('throttle:10,1,treefund-payment-sync:');
         Route::get('/orders/{order}/certificate', [AdoptionController::class, 'certificate'])->name('orders.certificate');
         Route::get('/trees', [AdoptionController::class, 'trees'])->name('trees');
         Route::get('/map/data', [AdoptionController::class, 'mapData'])->name('map.data');

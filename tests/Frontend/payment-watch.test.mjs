@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { initPaymentWatch } from '../../resources/js/payment-watch.js';
 
-function fixture({issued = true, status = 'pending', code = 200} = {}) {
+function fixture({issued = true, status = 'pending', code = 200, deadline} = {}) {
     const timers = new Map();
     const handlers = {};
     const notice = {textContent: ''};
@@ -13,7 +13,7 @@ function fixture({issued = true, status = 'pending', code = 200} = {}) {
         hidden: false,
         querySelector(selector) {
             return selector === '[data-payment-watch]'
-                ? {dataset: {syncUrl: '/orders/9/sync', paymentIssued: String(issued)}} : notice;
+                ? {dataset: {syncUrl: '/orders/9/sync', paymentIssued: String(issued), paymentDeadline: deadline}} : notice;
         },
         addEventListener(name, handler) { handlers[name] = handler; },
     };
@@ -60,6 +60,14 @@ test('no transaction means no polling until Snap is opened', () => {
     assert.equal(f.timers.size, 0);
     f.watcher.start();
     assert.equal(f.timers.size, 1);
+});
+
+test('a pending order without Snap refreshes when its deadline has passed', async () => {
+    const f = fixture({issued: false, status: 'expired', deadline: '2020-01-01T00:00:00Z'});
+    await f.tick();
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.reloads, 1);
+    assert.equal(f.timers.size, 0);
 });
 
 test('hidden tabs pause requests and returning to the tab checks immediately', async () => {

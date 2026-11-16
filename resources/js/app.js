@@ -2,6 +2,7 @@ import { initPaymentWatch } from './payment-watch';
 import { initRevisionUI } from './revision-ui';
 import { initFilterNavigation } from './filter-navigation';
 import { initPaymentMethods, paymentOptions } from './payment-methods';
+import { copySimulatorCode, showBankSimulator, showQrisSimulator } from './payment-simulator';
 import L from 'leaflet';
 import 'leaflet/dist/leaflet.css';
 import markerIcon from 'leaflet/dist/images/marker-icon.png';
@@ -41,6 +42,46 @@ function fitMap(map, markers, maxZoom = 15) {
     if (markers.length) map.fitBounds(L.featureGroup(markers).getBounds().pad(.2), { maxZoom });
 }
 
+function treeMarker(map, row, state) {
+    const label = state === 'waiting' ? 'Titik referensi lahan: ' + row.plot : 'Tanam terverifikasi: ' + row.code;
+    const icon = new L.Icon.Default({ className: 'tree-marker-' + state });
+    return L.marker([row.latitude, row.longitude], { icon, title: label, alt: label }).addTo(map);
+}
+
+function separateTreeMarkers(map, markers) {
+    const entries = markers.map(marker => ({
+        marker,
+        location: marker.getLatLng(),
+        connector: L.polyline([], { color: '#52675b', weight: 1.5, opacity: .75, interactive: false }).addTo(map),
+    }));
+    const bounds = L.latLngBounds(entries.map(entry => entry.location));
+    function arrange() {
+        const placed = [];
+        for (const { marker, location, connector } of entries) {
+            const origin = map.latLngToLayerPoint(location);
+            let point = origin;
+            const isOccupied = ({x, y}) => placed.some(other => Math.abs(other.x - x) < 32 && Math.abs(other.y - y) < 43);
+            for (let ring = 1; isOccupied(point); ring++) {
+                const offsets = [[ring, 0], [-ring, 0], [0, -ring], [0, ring], [ring, -ring], [-ring, -ring], [ring, ring], [-ring, ring]];
+                const free = offsets.map(([x, y]) => origin.add([x * 34, y * 44])).find(candidate => !isOccupied(candidate));
+                if (free) point = free;
+            }
+            placed.push(point);
+            const displayed = point.equals(origin) ? location : map.layerPointToLatLng(point);
+            if (!marker.getLatLng().equals(displayed)) marker.setLatLng(displayed);
+            connector.setLatLngs(point.equals(origin) ? [] : [location, displayed]);
+        }
+    }
+    map.on('moveend resize', arrange);
+    arrange();
+
+    return {
+        fit() {
+            if (bounds.isValid()) map.fitBounds(bounds.pad(.2), { maxZoom: 15, padding: [35, 48] });
+        },
+    };
+}
+
 window.TreeFund = {
     miniMap(id) {
         const element = document.getElementById(id);
@@ -50,11 +91,34 @@ window.TreeFund = {
     },
 };
 
+function initCoordinateMap(element) {
+    if (maps.has(element)) return maps.get(element);
+    const map = baseMap(element, Number(element.dataset.lat), Number(element.dataset.lng));
+    const planting = [Number(element.dataset.lat), Number(element.dataset.lng)];
+    const marker = L.marker(planting).addTo(map);
+    if (element.hasAttribute('data-plot-lat') && element.hasAttribute('data-plot-lng')) {
+        const plot = [Number(element.dataset.plotLat), Number(element.dataset.plotLng)];
+        marker.bindPopup('Titik bukti tanam');
+        const plotMarker = L.circleMarker(plot, { color: '#b45309', radius: 8 }).addTo(map).bindPopup('Titik referensi lahan');
+        fitMap(map, [marker, plotMarker], 16);
+        const distance = map.distance(planting, plot);
+        const summary = element.nextElementSibling;
+        if (summary?.matches('[data-planting-distance]')) {
+            const meters = Math.round(distance).toLocaleString('id-ID');
+            summary.textContent = distance > 1000
+                ? 'Jarak sekitar ' + meters + ' m dari titik referensi lahan. Periksa lokasi sebelum menyetujui.'
+                : 'Jarak sekitar ' + meters + ' m dari titik referensi lahan.';
+            summary.classList.toggle('flash', distance > 1000);
+            summary.classList.toggle('warning', distance > 1000);
+        }
+    }
+    return map;
+}
+
 async function initMaps(scope) {
     scope.querySelectorAll('[data-coordinate-map]').forEach(element => {
         if (element.closest('dialog') && !element.closest('dialog').open) return;
-        const map = baseMap(element, Number(element.dataset.lat), Number(element.dataset.lng));
-        L.marker([Number(element.dataset.lat), Number(element.dataset.lng)]).addTo(map);
+        initCoordinateMap(element);
     });
     if (scope.querySelector('#plot-preview-map')) window.TreeFund.miniMap('plot-preview-map');
     const overview = scope.querySelector('[data-overview-map]');
@@ -76,16 +140,45 @@ async function initMaps(scope) {
             const rows = await response.json();
             if (!treeElement.isConnected) return;
             const selected = Number(new URLSearchParams(location.search).get('tree'));
-            const markers = rows.map(row => {
+            const waitingByPlot = new Map();
+            const markers = [];
+            let selectedMarker;
+            for (const row of rows) {
+                if (!row.planted) {
+                    if (!waitingByPlot.has(row.plot_id)) waitingByPlot.set(row.plot_id, []);
+                    waitingByPlot.get(row.plot_id).push(row);
+                    continue;
+                }
                 const popup = document.createElement('div');
                 popup.append(text('strong', row.species), text('p', row.code), text('p', row.plot), text('small', 'Diperbarui ' + row.updated_at));
-                const marker = L.marker([row.latitude, row.longitude]).addTo(map).bindPopup(popup);
+                const marker = treeMarker(map, row, 'verified').bindPopup(popup, { autoPan: false });
                 marker.on('click', () => { if (selected !== row.id) location.assign('/trees?tree=' + encodeURIComponent(row.id)); });
-                if (selected === row.id) { marker.openPopup(); map.setView([row.latitude, row.longitude], 15); }
-                return marker;
-            });
-            if (!rows.some(row => row.id === selected)) fitMap(map, markers);
-            scope.querySelector('[data-map-fit]')?.addEventListener('click', () => fitMap(map, markers));
+                if (selected === row.id) selectedMarker = marker;
+                markers.push(marker);
+            }
+            for (const group of waitingByPlot.values()) {
+                const plot = group[0];
+                const popup = document.createElement('div');
+                popup.className = 'tree-waiting-popup';
+                popup.append(text('strong', plot.plot), text('p', 'Titik referensi lahan · ' + group.length + ' pohon menunggu'));
+                for (const row of group) {
+                    const link = text('a', row.species + ' · ' + row.code);
+                    link.href = '/trees?tree=' + encodeURIComponent(row.id);
+                    popup.append(link);
+                }
+                const marker = treeMarker(map, plot, 'waiting').bindPopup(popup, { autoPan: false });
+                if (group.some(row => row.id === selected)) selectedMarker = marker;
+                markers.push(marker);
+            }
+            const selectedLocation = selectedMarker?.getLatLng();
+            const positions = separateTreeMarkers(map, markers);
+            if (selectedLocation) {
+                map.setView(selectedLocation, 15);
+                selectedMarker.openPopup();
+            } else {
+                positions.fit();
+            }
+            scope.querySelector('[data-map-fit]')?.addEventListener('click', positions.fit);
         } catch {
             if (treeElement.isConnected) { const note = text('p', 'Peta belum dapat memuat titik. Foto dan timeline tetap dapat dibaca.'); note.className = 'map-network-note'; note.setAttribute('role', 'status'); treeElement.append(note); }
         }
@@ -101,8 +194,20 @@ async function initMaps(scope) {
             if (!publicElement.isConnected) return;
             const markers = rows.map(row => {
                 const popup = document.createElement('div');
+                popup.className = 'public-plot-popup';
+                if (row.photo && (/^assets\/photos\/[a-z0-9-]+\.jpg$/i).test(row.photo)) {
+                    const image = document.createElement('img');
+                    image.src = '/' + row.photo;
+                    image.alt = 'Foto referensi agroforestri';
+                    image.width = 210;
+                    image.height = 96;
+                    image.addEventListener('error', () => image.remove(), { once: true });
+                    popup.append(image);
+                }
                 popup.append(text('strong', row.name), text('p', row.location), text('p', row.group), text('small', row.species.join(', ') + ' · Tersedia ' + row.available + ' pohon'));
-                const link = text('a', 'Lihat penawaran →'); link.href = '/catalog?q=' + encodeURIComponent(row.name); popup.append(link);
+                const link = text('a', 'Lihat penawaran →');
+                link.href = '/catalog?q=' + encodeURIComponent(row.name);
+                popup.append(link);
                 return L.marker([row.latitude, row.longitude]).addTo(map).bindPopup(popup);
             });
             fitMap(map, markers, 12);
@@ -127,16 +232,35 @@ function openReview(button) {
     dialog.showModal();
     dialog.querySelectorAll('[data-evidence-src]').forEach(loadEvidence);
     requestAnimationFrame(() => dialog.querySelectorAll('[data-coordinate-map]').forEach(element => {
-        if (!maps.has(element)) {
-            const map = baseMap(element, Number(element.dataset.lat), Number(element.dataset.lng));
-            L.marker([Number(element.dataset.lat), Number(element.dataset.lng)]).addTo(map);
-        }
-        maps.get(element).invalidateSize();
+        initCoordinateMap(element).invalidateSize();
     }));
+}
+
+function initTreePicker(scope) {
+    const picker = scope.querySelector('[data-tree-picker]');
+    if (!picker) return;
+
+    picker.querySelector('[data-tree-search]').addEventListener('input', event => {
+        const words = event.target.value.toLocaleLowerCase('id-ID').trim().split(/\s+/).filter(Boolean);
+        let matches = 0;
+        for (const group of picker.querySelectorAll('[data-tree-group]')) {
+            let count = 0;
+            for (const option of group.querySelectorAll('[data-tree-option]')) {
+                const label = option.textContent.toLocaleLowerCase('id-ID');
+                option.hidden = !words.every(word => label.includes(word));
+                if (!option.hidden) count++;
+            }
+            group.hidden = words.length > 0 && count === 0;
+            group.querySelector('[data-tree-count]').textContent = count;
+            matches += count;
+        }
+        picker.querySelector('[data-tree-search-empty]').hidden = !words.length || matches > 0;
+    });
 }
 
 function initializePage(scope = document) {
     initRevisionUI(scope);
+    initTreePicker(scope);
     initPaymentMethods(scope);
     scope.querySelectorAll('[data-checkout]').forEach(form => {
         const quantity = form.querySelector('[data-quantity]');
@@ -198,6 +322,8 @@ document.addEventListener('click', event => {
     }
     const pay = event.target.closest('[data-pay]');
     if (pay) payOrder(pay);
+    const copy = event.target.closest('[data-copy-simulator], [data-copy-bank-code]');
+    if (copy) copySimulatorCode(copy);
     const back = event.target.closest('[data-back]');
     if (back) { if (history.length > 1) history.back(); else location.assign('/dashboard'); }
 });
@@ -231,28 +357,132 @@ document.addEventListener('change', event => {
     const url = URL.createObjectURL(file); image.onload = () => URL.revokeObjectURL(url); image.src = url; input.parentElement.append(image);
 });
 
+let busyIndicator;
+let activeOperation;
+
+function beginOperation(message) {
+    if (activeOperation) return null;
+    const operation = {};
+    activeOperation = operation;
+    busyIndicator ??= document.createElement('div');
+    busyIndicator.className = 'operation-indicator';
+    busyIndicator.setAttribute('role', 'status');
+    const textBox = text('span', message);
+    const spinner = document.createElement('i');
+    spinner.setAttribute('aria-hidden', 'true');
+    busyIndicator.replaceChildren(spinner, textBox);
+    document.body.append(busyIndicator);
+    return () => {
+        if (activeOperation !== operation) return;
+        activeOperation = null;
+        busyIndicator.remove();
+    };
+}
+
+document.addEventListener('click', event => {
+    if (activeOperation && event.target.closest('a,button,input,select,textarea,summary')) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
+}, true);
+document.addEventListener('submit', event => {
+    if (activeOperation) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    }
+}, true);
+document.addEventListener('submit', event => {
+    const form = event.target;
+    if (event.defaultPrevented || form.method.toLowerCase() !== 'post' || form.target) return;
+    beginOperation('Menyimpan perubahan…');
+});
+document.addEventListener('treefund:form-processing', () => beginOperation('Menyimpan perubahan…'));
+window.addEventListener('pageshow', () => {
+    activeOperation = null;
+    busyIndicator?.remove();
+});
+
 async function payOrder(button) {
-    if (button.disabled) return;
+    if (button.disabled || activeOperation) return;
     const message = document.querySelector('[data-payment-message]');
-    button.disabled = true; message.textContent = 'Menyiapkan pembayaran Sandbox…';
+    const { method, bank } = button.dataset;
+    const finishPreparing = beginOperation('Menyiapkan pembayaran Sandbox…');
+    let confirming = false;
+    let popupSettled = false;
+    button.disabled = true;
+    const releaseButton = () => { button.disabled = false; };
+    const confirmStatus = async (hint, waitForSettlement = false) => {
+        if (confirming) return;
+        confirming = true;
+        message.textContent = hint;
+        const finish = beginOperation(hint);
+        const timeout = new Promise(resolve => setTimeout(resolve, waitForSettlement ? 12000 : 6000));
+        let reloading = false;
+        try {
+            const check = paymentWatch?.check();
+            const status = await Promise.race([check, timeout]);
+            if (status && status !== 'pending') {
+                reloading = true;
+                return;
+            }
+            if (waitForSettlement && status === 'pending') await timeout;
+            message.textContent = 'Status belum dikonfirmasi. TreeFund akan memeriksa otomatis.';
+        } finally {
+            if (!reloading) {
+                finish?.();
+                releaseButton();
+                confirming = false;
+            }
+        }
+    };
     try {
-        const response = await fetch(button.dataset.pay, { method: 'POST', credentials: 'same-origin', headers: { 'X-CSRF-TOKEN': csrf(), Accept: 'application/json' } });
+        const response = await fetch(button.dataset.pay, {
+            method: 'POST', credentials: 'same-origin', signal: AbortSignal.timeout(25000),
+            headers: { 'X-CSRF-TOKEN': csrf(), Accept: 'application/json', 'Content-Type': 'application/json' },
+            body: JSON.stringify({ method }),
+        });
         const data = await response.json();
         if (!response.ok) throw new Error(Object.values(data.errors ?? {}).flat()[0] ?? data.message ?? 'Pembayaran belum dapat dibuka.');
+        if (data.qr_url) {
+            showQrisSimulator(data.qr_url);
+            paymentWatch?.start();
+            releaseButton();
+            return;
+        }
         if (!window.snap) throw new Error('Snap Midtrans belum dimuat. Periksa koneksi internet dan client key.');
+        finishPreparing();
         paymentWatch?.start();
         window.snap.pay(data.token, {
-            ...paymentOptions(button.dataset.method, button.dataset.bank),
-            onSuccess: () => { message.textContent = 'Pembayaran diterima. Mengonfirmasi status ke server…'; paymentWatch?.check(); button.disabled = false; },
-            onPending: () => { message.textContent = 'Menunggu pembayaran. Status diperiksa otomatis.'; paymentWatch?.start(); button.disabled = false; },
-            onError: () => { message.textContent = 'Pembayaran belum berhasil. Periksa status pesanan sebelum mencoba kembali.'; button.disabled = false; },
-            onClose: () => { message.textContent = 'Popup ditutup. Penutupan popup tidak membatalkan pembayaran.'; button.disabled = false; },
+            ...paymentOptions(method, bank),
+            onSuccess: () => {
+                popupSettled = true;
+                confirmStatus('Pembayaran diterima. Mengonfirmasi ke server…', true);
+            },
+            onPending: result => {
+                popupSettled = true;
+                showBankSimulator(result);
+                message.textContent = 'Menunggu pembayaran. Status diperiksa otomatis.';
+                paymentWatch?.start();
+                releaseButton();
+            },
+            onError: () => {
+                popupSettled = true;
+                confirmStatus('Memeriksa hasil pembayaran…');
+            },
+            onClose: () => {
+                if (!popupSettled) confirmStatus('Popup ditutup. Memeriksa status pembayaran…');
+            },
         });
-    } catch (error) { message.textContent = error.message; button.disabled = false; }
+    } catch (error) {
+        message.textContent = error.name === 'TimeoutError' ? 'Pembayaran belum dapat dibuka. Silakan coba lagi.' : error.message;
+        releaseButton();
+    } finally {
+        finishPreparing();
+    }
 }
 
 initializePage();
-paymentWatch = initPaymentWatch({ csrf });
+paymentWatch = initPaymentWatch({ csrf, onPaymentDetails: showBankSimulator });
 initFilterNavigation({
     beforeReplace(main) {
         evidenceObserver?.disconnect();

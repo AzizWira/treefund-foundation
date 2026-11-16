@@ -11,7 +11,6 @@ use App\Models\Plot;
 use App\Models\Tree;
 use App\Models\User;
 use App\Services\ActivityService;
-use App\Services\AdoptionService;
 use App\Services\MidtransService;
 use Dompdf\Dompdf;
 use Illuminate\Support\Facades\Artisan;
@@ -98,11 +97,7 @@ Artisan::command('treefund:reconcile', function () {
     Adoption::where('status', 'pending')->where('is_demo', false)->orderBy('id')->chunkById(100, function ($orders) {
         foreach ($orders as $order) {
             try {
-                if ($order->snap_token) {
-                    app(AdoptionService::class)->applyProviderStatus($order, app(MidtransService::class)->status($order));
-                } else {
-                    app(AdoptionService::class)->expireUnissued($order);
-                }
+                app(MidtransService::class)->reconcile($order);
             } catch (Throwable $e) {
                 report($e);
                 $this->warn($order->reference.': status belum pasti, kuota tetap ditahan untuk mencegah overselling.');
