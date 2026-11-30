@@ -62,6 +62,8 @@ Route::middleware(['auth', 'verified'])->group(function () {
     Route::prefix('partner')->middleware('role:partner')->group(function () {
         Route::get('/partnership', [PartnerController::class, 'partnership'])->name('partner.partnership');
         Route::post('/partnership', [PartnerController::class, 'savePartnership']);
+        Route::get('/offers', [\App\Http\Controllers\OfferSubmissionController::class, 'partnerIndex'])->name('partner.offers');
+        Route::post('/offers', [\App\Http\Controllers\OfferSubmissionController::class, 'submit'])->name('partner.offers.submit')->middleware(\App\Http\Middleware\NormalizeRupiah::class);
         Route::get('/plots', [PartnerController::class, 'plots'])->name('partner.plots');
         Route::post('/plots', [PartnerController::class, 'savePlot']);
         Route::get('/work-orders', [PartnerController::class, 'workOrders'])->name('partner.works');
@@ -77,12 +79,14 @@ Route::middleware(['auth', 'verified'])->group(function () {
         Route::delete('/members/{member}', [PartnerController::class, 'deleteMember']);
     });
     Route::prefix('admin')->middleware('role:admin')->group(function () {
+        Route::get('/offer-submissions', [\App\Http\Controllers\OfferSubmissionController::class, 'adminIndex'])->name('admin.offer-submissions');
+        Route::post('/offer-submissions/{submission}/review', [\App\Http\Controllers\OfferSubmissionController::class, 'review'])->name('admin.offer-submissions.review');
         Route::get('/catalog', [AdminController::class, 'catalog'])->name('admin.catalog');
-        Route::post('/catalog', [AdminController::class, 'saveOffer']);
+        Route::post('/catalog', [AdminController::class, 'saveOffer'])->middleware(\App\Http\Middleware\NormalizeRupiah::class);
         Route::get('/disbursements', [AdminController::class, 'funds'])->name('admin.funds');
         Route::post('/disbursements/{disbursement}/review', [AdminController::class, 'reviewFunds']);
-        Route::post('/disbursements/{disbursement}/transfer', [AdminController::class, 'recordTransfer']);
-        Route::post('/allocations/{work}', [AdminController::class, 'allocation']);
+        Route::post('/disbursements/{disbursement}/transfer', [AdminController::class, 'recordTransfer'])->middleware(\App\Http\Middleware\NormalizeRupiah::class);
+        Route::post('/allocations/{work}', [AdminController::class, 'allocation'])->middleware(\App\Http\Middleware\NormalizeRupiah::class);
         Route::get('/reports', [AdminController::class, 'reports'])->name('admin.reports');
         Route::get('/reports/export', [AdminController::class, 'export'])->name('admin.export');
         Route::get('/settings', [AdminController::class, 'settings'])->name('admin.settings');

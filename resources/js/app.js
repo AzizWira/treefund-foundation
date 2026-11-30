@@ -1,3 +1,4 @@
+import { initRupiahInputs } from './rupiah-input';
 import { initPaymentWatch } from './payment-watch';
 import { initRevisionUI } from './revision-ui';
 import { initFilterNavigation } from './filter-navigation';
@@ -259,6 +260,7 @@ function initTreePicker(scope) {
 }
 
 function initializePage(scope = document) {
+    initRupiahInputs(scope);
     initRevisionUI(scope);
     initTreePicker(scope);
     initPaymentMethods(scope);
